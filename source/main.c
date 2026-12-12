@@ -14,6 +14,7 @@ int main(int argc, char **argv)
 	init_stuff();
 	
 	printf("ds4pair Wii version by xerpi\n");
+	copy_fakemote_log();
 	printf("Connect a DS4 controller to the USB and press A.  Press HOME to exit.\n\n");
 	
 	while(run) {
@@ -25,6 +26,7 @@ int main(int argc, char **argv)
 		if (pressed & WPAD_BUTTON_HOME) run = 0;
 		VIDEO_WaitVSync();
 	}
-	
+
+	USB_Deinitialize();
 	return 0;
 }

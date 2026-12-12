@@ -1,0 +1,17 @@
+# Build output
+/build/
+*.elf
+*.dol
+*.map
+*.o
+*.d
+
+# IDE / editor
+.idea/
+.vscode/
+*.swp
+*~
+
+# macOS
+.DS_Store
+._*

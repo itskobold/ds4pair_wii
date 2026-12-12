@@ -7,183 +7,388 @@
 #include "utils.h"
 
 /*
-config header:
+config file (list of paired DS4 controllers):
 	offset  |  size  |  value
-	   0    |   4    |  number of paired devices
+	   0    |   4    |  number of paired devices (u32, big endian)
 	   4    |   6    |  BT MAC of the 1st device
 	  4+6*i |   6    |  BT MAC of the i-th device
+
+Older versions of this tool wrote a bare 6-byte MAC (no count); such a file
+is read as a one-entry list and rewritten in the format above.
 */
+#define CONF_MAX_DEVICES 16
 static const char conf_file[] ATTRIBUTE_ALIGN(32) = "/shared2/sys/ds4wiibt.dat";
 
 int run = 1;
-static int bd_addr_read = 0;
+static volatile int bd_addr_read = 0;
+static volatile s32 bd_addr_result = 0;
+
+/* DMA buffer for USB control transfers: 32-byte aligned and a whole number
+ * of cache lines, so IOS cache maintenance never touches unrelated data. */
+static u8 ctrl_buf[64] ATTRIBUTE_ALIGN(32);
+
+/* HID interface number of the DS4 (interfaces 0-2 are USB audio on both the
+ * CUH-ZCT1 and CUH-ZCT2). Detected from the descriptors when possible. */
+#define DS4_DEFAULT_HID_IFACE 3
+static u16 ds4_iface = DS4_DEFAULT_HID_IFACE;
 static int heap_id = -1;
 static void *xfb = NULL;
 static GXRModeObj *rmode = NULL;
 
-static void button_cb()
+static void power_cb(void)
+{
+	run = 0;
+}
+
+static void reset_cb(u32 irq, void *ctx)
 {
 	run = 0;
 }
 
 void init_stuff()
 {
-	SYS_SetResetCallback(button_cb);
-	SYS_SetPowerCallback(button_cb);
+	SYS_SetResetCallback(reset_cb);
+	SYS_SetPowerCallback(power_cb);
 	fatInitDefault();
 	init_video();
 	WPAD_Init();
 	heap_id = iosCreateHeap(4096);
+	/* Current libogc no longer brings up USB on its own: without this the
+	 * USB heap is never created and /dev/usb/ven + /dev/usb/hid (IOS58's
+	 * USBv5 interfaces, where the DS4 lives) are never opened, so no USB
+	 * device can be listed or talked to. */
+	s32 ret = USB_Initialize();
+	if (ret < 0)
+		printf("USB_Initialize failed: %d\n", ret);
+}
+
+static int is_ds4(const usb_device_entry *de)
+{
+	return de->vid == SONY_VID && (de->pid == DS4_PID || de->pid == DS4_2_PID);
+}
+
+/* Look for the DS4 among HID-class devices first (on IOS58 each interface is
+ * presented as its own device, and the DS4's HID interface is on
+ * /dev/usb/hid), then among all devices as a fallback. */
+static int find_ds4(usb_device_entry *out)
+{
+	static const u8 classes[] = { USB_CLASS_HID, 0 };
+	usb_device_entry dev_entry[16];
+	int c, i;
+
+	for (c = 0; c < (int)(sizeof(classes) / sizeof(classes[0])); c++) {
+		u8 dev_count = 0;
+		s32 ret = USB_GetDeviceList(dev_entry, 16, classes[c], &dev_count);
+		if (ret < 0) {
+			printf("Error getting USB device list: %d\n", ret);
+			continue;
+		}
+		for (i = 0; i < dev_count && i < 16; i++) {
+			if (is_ds4(&dev_entry[i])) {
+				*out = dev_entry[i];
+				return 1;
+			}
+		}
+		if (c == (int)(sizeof(classes) / sizeof(classes[0])) - 1) {
+			printf("USB devices seen (%d):", dev_count);
+			for (i = 0; i < dev_count && i < 16; i++)
+				printf(" %04x:%04x", dev_entry[i].vid, dev_entry[i].pid);
+			printf("\n");
+		}
+	}
+	return 0;
+}
+
+static u16 find_hid_interface(s32 fd)
+{
+	usb_devdesc desc;
+	u16 iface = DS4_DEFAULT_HID_IFACE;
+	int c, i, found = 0;
+
+	memset(&desc, 0, sizeof(desc));
+	if (USB_GetDescriptors(fd, &desc) < 0)
+		return iface;
+
+	for (c = 0; c < desc.bNumConfigurations && desc.configurations && !found; c++) {
+		usb_configurationdesc *ucd = &desc.configurations[c];
+		for (i = 0; i < ucd->bNumInterfaces && ucd->interfaces; i++) {
+			if (ucd->interfaces[i].bInterfaceClass == USB_CLASS_HID) {
+				iface = ucd->interfaces[i].bInterfaceNumber;
+				found = 1;
+				break;
+			}
+		}
+	}
+	USB_FreeDescriptors(&desc);
+	return iface;
 }
 
 void find_and_set_mac()
 {
 	struct bd_addr bdaddr;
-	bd_addr_read = 0;
-
-	BTE_ReadBdAddr(&bdaddr, bte_read_bdaddr_cb);
-	
-	//Wait until we get the callback...
-	while (!bd_addr_read) usleep(1000);
-		
-	//Find the DS4 controller
-	usb_device_entry dev_entry[8];
-	unsigned char dev_count;
-	if (USB_GetDeviceList(dev_entry, 8, USB_CLASS_HID, &dev_count) < 0) {
-		printf("Error getting USB device list.\n"); return;
-	}
-		
 	int i;
-	usb_device_entry *de;
-	for (i = 0; i < dev_count; ++i) {
-		de = &dev_entry[i];
-		
-		if (de->vid == SONY_VID && ((de->pid == DS4_PID) || (de->pid == DS4_2_PID))) {
-			printf("DS4 found.\n");
-			
-			int fd;
-			if (USB_OpenDevice(de->device_id, de->vid, de->pid, &fd) < 0) {
-				printf("Could not open the DS4.\n"); return;
-			}
-		
-			printf("Wii local BD MAC: ");
-			print_mac(bdaddr.addr);
-			printf("\n");
-			
-			unsigned char paired[6] = {0},
-				ds4_mac[6] ATTRIBUTE_ALIGN(32) = {0};
-			get_bdaddrs(fd, paired, ds4_mac);
-			printf("Controller's bluetooth MAC address: ");
-			print_mac(ds4_mac);
-			printf("\n");
-			printf("\nCurrent controller paired address: ");
-			print_mac(paired);
-			printf("\n");
-			
-			//Write the MAC to the NAND
-			if (config_add_mac(ds4_mac)) {
-				printf("DS4 MAC added to the config file!\n");
-			}
 
-			struct bd_addr bd2;
-			memcpy(bd2.addr, paired, sizeof(uint8_t) * 6);
-			if (bd_addr_cmp(&bdaddr, &bd2)) {
-				printf("\n\nAddress is already set! Press HOME to exit.\n");
-				return;
-			}		
-			
-			printf("\nSetting the pair address...");
-			uint8_t *mac2 = bdaddr.addr;
-			set_paired_mac(fd, mac2);
-			u8 mac[6] = {0};
-			get_bdaddrs(fd, mac, NULL);
-			printf("\nController's pair address set to: ");
-			print_mac(mac);
-			
-			memcpy(bd2.addr, mac2, sizeof(uint8_t) * 6);
-			if (bd_addr_cmp(&bdaddr, &bd2)) {
-				printf("\n\nAddress set correctly! Press HOME to exit.\n");	  
-			} else {
-				printf("\n\nPair MAC Address could not be set correctly.\n");	
-			}
-			
-			USB_CloseDevice(&fd);
-			return;
-		}
+	bd_addr_read = 0;
+	bd_addr_result = 0;
+	memset(&bdaddr, 0, sizeof(bdaddr));
+	BTE_ReadBdAddr(&bdaddr, bte_read_bdaddr_cb);
+
+	//Wait until we get the callback (but don't hang forever)
+	for (i = 0; i < 3000 && !bd_addr_read; i++) usleep(1000);
+	if (!bd_addr_read || bd_addr_result < 0) {
+		printf("Could not read the Wii's Bluetooth address (%d).\n", (int)bd_addr_result);
+		return;
 	}
-	printf("No controller found on USB busses.\n");
+
+	printf("Wii local BD MAC: ");
+	print_mac(bdaddr.addr);
+	printf("\n");
+
+	//Find the DS4 controller
+	usb_device_entry de;
+	if (!find_ds4(&de)) {
+		printf("No controller found on USB busses.\n");
+		printf("Plug it in, wait a couple of seconds and press A again.\n");
+		return;
+	}
+	printf("DS4 found (%04x:%04x).\n", de.vid, de.pid);
+
+	s32 fd;
+	s32 ret = USB_OpenDevice(de.device_id, de.vid, de.pid, &fd);
+	if (ret < 0) {
+		printf("Could not open the DS4: %d\n", ret);
+		return;
+	}
+
+	ds4_iface = find_hid_interface(fd);
+	printf("Using HID interface %u.\n", ds4_iface);
+
+	unsigned char paired[6] = {0}, ds4_mac[6] = {0};
+	ret = get_bdaddrs(fd, paired, ds4_mac);
+	if (ret < 0) {
+		printf("Could not read the controller's addresses: %d\n", ret);
+		goto out;
+	}
+	printf("Controller's bluetooth MAC address: ");
+	print_mac(ds4_mac);
+	printf("\n");
+	printf("\nCurrent controller paired address: ");
+	print_mac(paired);
+	printf("\n");
+
+	//Write the MAC to the NAND
+	ret = config_add_mac(ds4_mac);
+	if (ret > 0)
+		printf("DS4 MAC added to the config file!\n");
+	else if (ret == 0)
+		printf("DS4 MAC already in the config file.\n");
+
+	if (memcmp(bdaddr.addr, paired, 6) == 0) {
+		printf("\n\nAddress is already set!\n");
+		goto out;
+	}
+
+	u8 mac[6] = {0};
+	int attempt, ok = 0;
+	for (attempt = 1; attempt <= 3 && !ok; attempt++) {
+		printf("\nSetting the pair address (attempt %d)...", attempt);
+		ret = set_paired_mac(fd, bdaddr.addr);
+		if (ret < 0) {
+			printf(" failed: %d", ret);
+			usleep(250 * 1000);
+			continue;
+		}
+		/* give the controller a moment to commit it before reading back */
+		usleep(250 * 1000);
+		memset(mac, 0, sizeof(mac));
+		ret = get_bdaddrs(fd, mac, NULL);
+		ok = (ret >= 0 && memcmp(bdaddr.addr, mac, 6) == 0);
+	}
+	printf("\nController's pair address is now: ");
+	print_mac(mac);
+
+	if (ok) {
+		printf("\n\nAddress set correctly!\n");
+		printf("To avoid it connecting to the Wii by accident, turn the controller\n");
+		printf("off (hold PS for 10 s) before unplugging it. Apps that don't support\n");
+		printf("the DS4 (e.g. WiiFlow) can crash if it connects to them.\n");
+	} else {
+		printf("\n\nPair MAC Address could not be set correctly.\n");
+		printf("The controller ignored the request. This happens when it is still\n");
+		printf("connected over Bluetooth to another device (PC, Mac, PS4, phone):\n");
+		printf("turn Bluetooth off there or disconnect the controller, unplug it,\n");
+		printf("hold PS for 10 s to power it off, plug it back in and press A.\n");
+	}
+
+out:
+	USB_CloseDevice(&fd);
+	printf("\nPress A to pair another controller, or HOME to exit.\n");
 }
 
-//Deletes the config file and adds this mac
-int config_add_mac(const uint8_t *mac)
+static u8 conf_buf[128] ATTRIBUTE_ALIGN(32); /* >= 4 + 6*CONF_MAX_DEVICES */
+
+/* Reads the controller list into macs[]. Returns the number of entries
+ * (0 if the file doesn't exist or is empty/unrecognised). */
+static int config_read_list(u8 macs[][6])
 {
-	ISFS_Initialize();
-	int fd = ISFS_Open(conf_file, ISFS_OPEN_RW);
-	if (fd >= 0) {
-		ISFS_Close(fd);
-		ISFS_Delete(conf_file);
+	int count = 0, i;
+	s32 fd = ISFS_Open(conf_file, ISFS_OPEN_READ);
+	if (fd < 0)
+		return 0;
+
+	memset(conf_buf, 0, sizeof(conf_buf));
+	s32 n = ISFS_Read(fd, conf_buf, sizeof(conf_buf));
+	ISFS_Close(fd);
+
+	if (n == 6) {
+		/* legacy file: a single bare MAC */
+		memcpy(macs[0], conf_buf, 6);
+		return 1;
 	}
-	printf("Creating config file... ");
-	int ret = ISFS_CreateFile(conf_file, 0, ISFS_OPEN_RW, ISFS_OPEN_RW, ISFS_OPEN_RW);
+	if (n < 4)
+		return 0;
+
+	count = (conf_buf[0] << 24) | (conf_buf[1] << 16) | (conf_buf[2] << 8) | conf_buf[3];
+	if (count < 0 || count > CONF_MAX_DEVICES || 4 + 6 * count > n) {
+		printf("Config file looks corrupt (%d entries, %d bytes); starting a new list.\n",
+			count, (int)n);
+		return 0;
+	}
+	for (i = 0; i < count; i++)
+		memcpy(macs[i], &conf_buf[4 + 6 * i], 6);
+	return count;
+}
+
+static int config_write_list(u8 macs[][6], int count)
+{
+	int i, len = 4 + 6 * count;
+	s32 fd, ret;
+
+	memset(conf_buf, 0, sizeof(conf_buf));
+	conf_buf[0] = (count >> 24) & 0xFF;
+	conf_buf[1] = (count >> 16) & 0xFF;
+	conf_buf[2] = (count >> 8) & 0xFF;
+	conf_buf[3] = count & 0xFF;
+	for (i = 0; i < count; i++)
+		memcpy(&conf_buf[4 + 6 * i], macs[i], 6);
+
+	/* Recreate the file so no stale bytes remain past the new end. */
+	ISFS_Delete(conf_file);
+	ret = ISFS_CreateFile(conf_file, 0, ISFS_OPEN_RW, ISFS_OPEN_RW, ISFS_OPEN_RW);
 	if (ret < 0) {
 		printf("Error creating \"%s\" : %d\n", conf_file, ret);
 		return -1;
 	}
-	printf("done!\n");
 	fd = ISFS_Open(conf_file, ISFS_OPEN_RW);
-	ISFS_Seek(fd, 0, SEEK_SET);
-	int n = ISFS_Write(fd, mac, 6);
+	if (fd < 0) {
+		printf("Error opening \"%s\" : %d\n", conf_file, fd);
+		return -1;
+	}
+	ret = ISFS_Write(fd, conf_buf, len);
 	ISFS_Close(fd);
+	if (ret != len) {
+		printf("Error writing \"%s\" : %d\n", conf_file, ret);
+		return -1;
+	}
+	return 0;
+}
+
+//Adds this mac to the list of paired controllers in the config file.
+//Returns 1 if it was added, 0 if it was already listed, -1 on error.
+int config_add_mac(const uint8_t *mac)
+{
+	u8 macs[CONF_MAX_DEVICES][6];
+	int count, i, ret;
+
+	ISFS_Initialize();
+	count = config_read_list(macs);
+
+	for (i = 0; i < count; i++) {
+		if (memcmp(macs[i], mac, 6) == 0) {
+			ISFS_Deinitialize();
+			printf("Paired controllers in config: %d\n", count);
+			return 0;
+		}
+	}
+
+	if (count == CONF_MAX_DEVICES) {
+		/* list full: drop the oldest entry */
+		printf("Config list full, forgetting ");
+		print_mac(macs[0]);
+		printf("\n");
+		memmove(macs[0], macs[1], 6 * (CONF_MAX_DEVICES - 1));
+		count--;
+	}
+	memcpy(macs[count++], mac, 6);
+
+	ret = config_write_list(macs, count);
 	ISFS_Deinitialize();
-	return (n == 6);
+	if (ret < 0)
+		return -1;
+
+	printf("Paired controllers in config: %d\n", count);
+	for (i = 0; i < count; i++) {
+		printf("  %d: ", i + 1);
+		print_mac(macs[i]);
+		printf("\n");
+	}
+	return 1;
 }
 
 int set_paired_mac(int fd, unsigned char *mac)
 {
-	u8 ATTRIBUTE_ALIGN(32) buf[] = {
-		0x13,
-		mac[5], mac[4], mac[3], mac[2], mac[1], mac[0],
-		0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-		0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00
-	};
+	/* Feature report 0x13: host BD_ADDR (little endian) + 16-byte link key */
+	const u16 len = 23;
+	memset(ctrl_buf, 0, sizeof(ctrl_buf));
+	ctrl_buf[0] = 0x13;
+	ctrl_buf[1] = mac[5];
+	ctrl_buf[2] = mac[4];
+	ctrl_buf[3] = mac[3];
+	ctrl_buf[4] = mac[2];
+	ctrl_buf[5] = mac[1];
+	ctrl_buf[6] = mac[0];
 	return USB_WriteCtrlMsg(fd,
 		USB_REQTYPE_INTERFACE_SET,
-		USB_REQ_SETCONFIG,
+		USB_REQ_SETCONFIG,             /* HID SET_REPORT (0x09) */
 		(USB_REPTYPE_FEATURE<<8) | 0x13,
-		0,
-		sizeof(buf),
-		buf);
+		ds4_iface,
+		len,
+		ctrl_buf);
 }
 
 int get_link_key(int fd, unsigned char *link_key)
 {
-	u8 ATTRIBUTE_ALIGN(32) buf[0x10];
+	memset(ctrl_buf, 0, sizeof(ctrl_buf));
 	int ret = USB_ReadCtrlMsg(fd,
 		USB_REQTYPE_INTERFACE_GET,
-		USB_REQ_CLEARFEATURE,
+		USB_REQ_CLEARFEATURE,          /* HID GET_REPORT (0x01) */
 		(USB_REPTYPE_FEATURE<<8) | 0x13,
-		0,
-		sizeof(buf),
-		buf);
-		
+		ds4_iface,
+		0x10,
+		ctrl_buf);
+
 	int i;
-	for(i = 0; i < ret; i++) {
-		link_key[i] = buf[i];
+	for(i = 0; i < ret && i < 0x10; i++) {
+		link_key[i] = ctrl_buf[i];
 	}
 	return ret;
 }
 
 int get_bdaddrs(int fd, unsigned char *paired_mac, unsigned char *ds4_mac)
 {
-	u8 ATTRIBUTE_ALIGN(32) buf[0x10];
+	/* Feature report 0x12: [0x12][DS4 addr x6][3 bytes][host addr x6], LE */
+	memset(ctrl_buf, 0, sizeof(ctrl_buf));
 	int ret = USB_ReadCtrlMsg(fd,
 		USB_REQTYPE_INTERFACE_GET,
-		USB_REQ_CLEARFEATURE,
+		USB_REQ_CLEARFEATURE,          /* HID GET_REPORT (0x01) */
 		(USB_REPTYPE_FEATURE<<8) | 0x12,
-		0,
-		sizeof(buf),
-		buf);
-	
+		ds4_iface,
+		0x10,
+		ctrl_buf);
+	if (ret < 0)
+		return ret;
+
+	u8 *buf = ctrl_buf;
 	if (paired_mac) {
 		paired_mac[0] = buf[15];
 		paired_mac[1] = buf[14];
@@ -207,6 +412,7 @@ int get_bdaddrs(int fd, unsigned char *paired_mac, unsigned char *ds4_mac)
 
 int bte_read_bdaddr_cb(s32 result, void *userdata)
 {
+	bd_addr_result = result;
 	bd_addr_read = 1;
 	return 1;
 }
@@ -229,4 +435,38 @@ void init_video()
 	VIDEO_WaitVSync();
 	if(rmode->viTVMode&VI_NON_INTERLACE) VIDEO_WaitVSync();
 	printf("\x1b[1;0H");
+}
+
+/* fakemote's diagnostic log (saved when Share + Options is held on a
+ * Bluetooth DS4): copied to the SD card for the person debugging it */
+static const char log_file[] ATTRIBUTE_ALIGN(32) = "/shared2/sys/ds4wiibt.log";
+static u8 log_buf[1024] ATTRIBUTE_ALIGN(32);
+
+void copy_fakemote_log(void)
+{
+	s32 fd, n;
+	FILE *f;
+
+	ISFS_Initialize();
+	fd = ISFS_Open(log_file, ISFS_OPEN_READ);
+	if (fd < 0) {
+		ISFS_Deinitialize();
+		return;
+	}
+	n = ISFS_Read(fd, log_buf, sizeof(log_buf));
+	ISFS_Close(fd);
+	ISFS_Deinitialize();
+	/* Nothing saved yet: the file is created empty */
+	if (n < 32 || memcmp(log_buf, "DS4L", 4) != 0)
+		return;
+
+	f = fopen("sd:/ds4wiibt.log", "wb");
+	if (!f) {
+		printf("fakemote log found, but it couldn't be copied to the SD card\n\n");
+		return;
+	}
+	fwrite(log_buf, 1, n, f);
+	fclose(f);
+	printf("fakemote log (saved %u time(s)) copied to sd:/ds4wiibt.log\n\n",
+	       (log_buf[12] << 24) | (log_buf[13] << 16) | (log_buf[14] << 8) | log_buf[15]);
 }
