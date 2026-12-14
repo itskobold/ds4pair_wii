@@ -3,6 +3,7 @@
 #include <string.h>
 #include <unistd.h>
 #include <fat.h>
+#include <dirent.h>
 #include <wiiuse/wpad.h>
 #include "utils.h"
 
@@ -469,4 +470,194 @@ void copy_fakemote_log(void)
 	fclose(f);
 	printf("fakemote log (saved %u time(s)) copied to sd:/ds4wiibt.log\n\n",
 	       (log_buf[12] << 24) | (log_buf[13] << 16) | (log_buf[14] << 8) | log_buf[15]);
+}
+
+/* Clears the Wii's list of paired controllers (SYSCONF BT.DINF): the
+ * synced Wii Remotes, the guest slots and the Balance Board. Only that entry
+ * is changed, in place, and the file keeps its size: the rest of the
+ * System Menu's settings are untouched. fakemote puts its two fake Wii
+ * Remotes back the next time a game or app loads IOS58. */
+static const char sysconf_file[] ATTRIBUTE_ALIGN(32) = "/shared2/sys/SYSCONF";
+static u8 conf_buf2[0x4000] ATTRIBUTE_ALIGN(32);
+static u8 sysconf_check[0x4000] ATTRIBUTE_ALIGN(32);
+
+#define DINF_SIZE (1 + 16 * 0x46)
+
+/* Returns the offset of BT.DINF's data, or -1 if the file isn't as expected */
+static int find_bt_dinf(const u8 *c)
+{
+	int count, i;
+
+	if (memcmp(c, "SCv0", 4) || memcmp(c + 0x4000 - 4, "SCed", 4))
+		return -1;
+	count = (c[4] << 8) | c[5];
+	if (count <= 0 || 6 + 2 * count > 0x4000)
+		return -1;
+	for (i = 0; i < count; i++) {
+		int off = (c[6 + 2 * i] << 8) | c[7 + 2 * i];
+		int type, namelen, len;
+		if (off < 6 || off + 1 + 32 + 2 > 0x4000)
+			return -1;
+		type = c[off] >> 5;
+		namelen = (c[off] & 0x1f) + 1;
+		if (namelen != 7 || memcmp(c + off + 1, "BT.DINF", 7))
+			continue;
+		/* A "big array": a 16-bit length that is the size minus one */
+		len = ((c[off + 8] << 8) | c[off + 9]) + 1;
+		if (type != 1 || len != DINF_SIZE || off + 10 + len > 0x4000 - 4)
+			return -1;
+		return off + 10;
+	}
+	return -1;
+}
+
+void clear_wii_pairings(void)
+{
+	s32 fd, n;
+	int at, i, listed;
+
+	ISFS_Initialize();
+	fd = ISFS_Open(sysconf_file, ISFS_OPEN_READ);
+	if (fd < 0) {
+		printf("Could not open the Wii's settings (%d). Nothing changed.\n\n", fd);
+		ISFS_Deinitialize();
+		return;
+	}
+	n = ISFS_Read(fd, conf_buf2, sizeof(conf_buf2));
+	ISFS_Close(fd);
+	at = n == sizeof(conf_buf2) ? find_bt_dinf(conf_buf2) : -1;
+	if (at < 0) {
+		printf("The Wii's settings file isn't in the expected format. Nothing changed.\n\n");
+		ISFS_Deinitialize();
+		return;
+	}
+
+	listed = conf_buf2[at];
+	printf("Controllers saved on this Wii: %d\n", listed);
+	for (i = 0; i < listed && i < 10; i++) {
+		const u8 *e = conf_buf2 + at + 1 + i * 0x46;
+		char name[65];
+		memcpy(name, e + 6, 64);
+		name[64] = 0;
+		printf("  %02x:%02x:%02x:%02x:%02x:%02x  %s\n", e[0], e[1], e[2], e[3], e[4], e[5], name);
+	}
+
+	memset(conf_buf2 + at, 0, DINF_SIZE);
+	fd = ISFS_Open(sysconf_file, ISFS_OPEN_RW);
+	if (fd < 0) {
+		printf("Could not open the Wii's settings for writing (%d). Nothing changed.\n\n", fd);
+		ISFS_Deinitialize();
+		return;
+	}
+	n = ISFS_Write(fd, conf_buf2, sizeof(conf_buf2));
+	ISFS_Close(fd);
+
+	fd = ISFS_Open(sysconf_file, ISFS_OPEN_READ);
+	if (fd >= 0) {
+		ISFS_Read(fd, sysconf_check, sizeof(sysconf_check));
+		ISFS_Close(fd);
+	}
+	ISFS_Deinitialize();
+	if (n != sizeof(conf_buf2) || fd < 0 || memcmp(conf_buf2, sysconf_check, sizeof(conf_buf2))) {
+		printf("Writing the Wii's settings failed (%d)!\n\n", n);
+		return;
+	}
+	printf("\nAll pairings cleared. Re-sync your Wii Remotes from the Wii Menu with\n");
+	printf("the red SYNC buttons. Bluetooth DS4s stay paired (that list is separate).\n\n");
+}
+
+/* Copies the Wii's list of paired controllers (SYSCONF BT.DINF, fakemote's
+ * fake Wii Remotes included) into every emulated NAND on the SD card
+ * (sd:/nands/NAME/shared2/sys/SYSCONF). A loader running a game or channel
+ * from an emulated NAND (WiiFlow) gives it that NAND's list instead of the
+ * Wii's, and fakemote only keeps the Wii's own one up to date. Only the list
+ * changes; the file's previous version is kept as SYSCONF.bak. */
+static u8 emu_conf[0x4000];
+static u8 emu_check[0x4000];
+
+static int read_sd_file(const char *path, u8 *buf, size_t size)
+{
+	FILE *f = fopen(path, "rb");
+	size_t n;
+	if (!f)
+		return -1;
+	n = fread(buf, 1, size, f);
+	fclose(f);
+	return n == size ? 0 : -1;
+}
+
+static int write_sd_file(const char *path, const u8 *buf, size_t size, const char *mode)
+{
+	FILE *f = fopen(path, mode);
+	size_t n;
+	if (!f)
+		return -1;
+	n = fwrite(buf, 1, size, f);
+	if (fclose(f) != 0 || n != size)
+		return -1;
+	return 0;
+}
+
+void copy_pairings_to_emunands(void)
+{
+	char path[256], backup[256];
+	struct dirent *ent;
+	DIR *dir;
+	s32 fd, n;
+	int at, found = 0;
+
+	ISFS_Initialize();
+	fd = ISFS_Open(sysconf_file, ISFS_OPEN_READ);
+	n = fd >= 0 ? ISFS_Read(fd, conf_buf2, sizeof(conf_buf2)) : fd;
+	if (fd >= 0)
+		ISFS_Close(fd);
+	ISFS_Deinitialize();
+	at = n == sizeof(conf_buf2) ? find_bt_dinf(conf_buf2) : -1;
+	if (at < 0) {
+		printf("Could not read the Wii's paired controllers (%d). Nothing changed.\n\n", n);
+		return;
+	}
+	printf("The Wii has %d paired controller(s).\n", conf_buf2[at]);
+
+	dir = opendir("sd:/nands");
+	if (!dir) {
+		printf("No emulated NANDs on the SD card (sd:/nands).\n\n");
+		return;
+	}
+	while ((ent = readdir(dir)) != NULL) {
+		int emu_at;
+		if (ent->d_name[0] == '.')
+			continue;
+		snprintf(path, sizeof(path), "sd:/nands/%s/shared2/sys/SYSCONF", ent->d_name);
+		if (read_sd_file(path, emu_conf, sizeof(emu_conf)) < 0)
+			continue;
+		found++;
+		emu_at = find_bt_dinf(emu_conf);
+		if (emu_at < 0) {
+			printf("  %s: its settings file isn't in the expected format, skipped\n", ent->d_name);
+			continue;
+		}
+		if (!memcmp(emu_conf + emu_at, conf_buf2 + at, DINF_SIZE)) {
+			printf("  %s: already the same\n", ent->d_name);
+			continue;
+		}
+		snprintf(backup, sizeof(backup), "%s.bak", path);
+		if (write_sd_file(backup, emu_conf, sizeof(emu_conf), "wb") < 0) {
+			printf("  %s: could not back its settings up, skipped\n", ent->d_name);
+			continue;
+		}
+		memcpy(emu_conf + emu_at, conf_buf2 + at, DINF_SIZE);
+		if (write_sd_file(path, emu_conf, sizeof(emu_conf), "r+b") < 0 ||
+		    read_sd_file(path, emu_check, sizeof(emu_check)) < 0 ||
+		    memcmp(emu_conf, emu_check, sizeof(emu_conf))) {
+			printf("  %s: WRITING FAILED; the previous file is %s\n", ent->d_name, backup);
+			continue;
+		}
+		printf("  %s: copied (%d controllers; previous file kept as SYSCONF.bak)\n",
+		       ent->d_name, emu_conf[emu_at]);
+	}
+	closedir(dir);
+	if (!found)
+		printf("No emulated NAND with a settings file under sd:/nands.\n");
+	printf("\n");
 }
