@@ -467,9 +467,25 @@ void copy_fakemote_log(void)
 		return;
 	}
 	fwrite(log_buf, 1, n, f);
-	fclose(f);
-	printf("fakemote log (saved %u time(s)) copied to sd:/ds4wiibt.log\n\n",
-	       (log_buf[12] << 24) | (log_buf[13] << 16) | (log_buf[14] << 8) | log_buf[15]);
+	if (fclose(f) != 0) {
+		printf("fakemote log found, but it couldn't be copied to the SD card\n\n");
+		return;
+	}
+	printf("fakemote log (saved %u time(s)%s) copied to sd:/ds4wiibt.log\n\n",
+	       ((log_buf[12] & 0x7F) << 24) | (log_buf[13] << 16) | (log_buf[14] << 8) | log_buf[15],
+	       log_buf[12] & 0x80 ? ", kept" : "");
+	/* Copied: a log fakemote marked to keep (the top bit of its saves count)
+	 * may be overwritten by its routine saves again */
+	if (log_buf[12] & 0x80) {
+		log_buf[12] &= 0x7F;
+		ISFS_Initialize();
+		fd = ISFS_Open(log_file, ISFS_OPEN_WRITE);
+		if (fd >= 0) {
+			ISFS_Write(fd, log_buf, n);
+			ISFS_Close(fd);
+		}
+		ISFS_Deinitialize();
+	}
 }
 
 /* Clears the Wii's list of paired controllers (SYSCONF BT.DINF): the
