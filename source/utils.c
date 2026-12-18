@@ -53,6 +53,7 @@ void init_stuff()
 	fatInitDefault();
 	init_video();
 	WPAD_Init();
+	PAD_Init();
 	heap_id = iosCreateHeap(4096);
 	/* Current libogc no longer brings up USB on its own: without this the
 	 * USB heap is never created and /dev/usb/ven + /dev/usb/hid (IOS58's
